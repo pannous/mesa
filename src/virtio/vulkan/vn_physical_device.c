@@ -1209,6 +1209,18 @@ vn_physical_device_get_native_extensions(
 #endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
 #ifdef VN_USE_WSI_PLATFORM
+   /* Enable swapchain unconditionally when WSI platform is available.
+    * The WSI code has fallback paths for when sync_fd isn't available
+    * (e.g., on macOS via MoltenVK which doesn't support sync_fd).
+    * See vn_wsi_fence_wait() for the fallback implementation.
+    */
+   exts->KHR_swapchain = true;
+   exts->KHR_swapchain_maintenance1 = true;
+   exts->KHR_swapchain_mutable_format = true;
+   exts->EXT_hdr_metadata = true;
+   exts->EXT_swapchain_maintenance1 = true;
+
+   /* These extensions require sync_fd support for proper operation */
    if (physical_dev->renderer_sync_fd.semaphore_importable) {
       exts->KHR_incremental_present = true;
 #ifndef VK_USE_PLATFORM_WIN32_KHR
@@ -1217,11 +1229,6 @@ vn_physical_device_get_native_extensions(
       exts->KHR_present_wait = true;
       exts->KHR_present_wait2 = true;
 #endif /* VK_USE_PLATFORM_WIN32_KHR */
-      exts->KHR_swapchain = true;
-      exts->KHR_swapchain_maintenance1 = true;
-      exts->KHR_swapchain_mutable_format = true;
-      exts->EXT_hdr_metadata = true;
-      exts->EXT_swapchain_maintenance1 = true;
    }
 
    /* VK_EXT_pci_bus_info is required by common wsi to decide whether native
