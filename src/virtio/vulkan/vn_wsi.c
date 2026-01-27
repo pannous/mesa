@@ -19,6 +19,10 @@
 #include "vn_physical_device.h"
 #include "vn_queue.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
 #ifndef DRM_FORMAT_MOD_LINEAR
 #define DRM_FORMAT_MOD_LINEAR 0
 #endif
@@ -138,17 +142,33 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
        physical_dev->renderer_driver_version <
           VN_MAKE_NVIDIA_VERSION(590, 48, 1, 0));
 
+   /* Try to open DRM primary node for VK_KHR_display support */
+   int display_fd = -1;
+   drmDevicePtr devices[8];
+   int num_devices = drmGetDevices2(0, devices, 8);
+   for (int i = 0; i < num_devices; i++) {
+      if (devices[i]->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+         display_fd = open(devices[i]->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+         if (display_fd >= 0)
+            break;
+      }
+   }
+   drmFreeDevices(devices, num_devices);
+
    const VkAllocationCallbacks *alloc =
       &physical_dev->instance->base.vk.alloc;
    VkResult result = wsi_device_init(
       &physical_dev->wsi_device, vn_physical_device_to_handle(physical_dev),
-      vn_wsi_proc_addr, alloc, -1, &physical_dev->instance->dri_options,
+      vn_wsi_proc_addr, alloc, display_fd, &physical_dev->instance->dri_options,
       &(struct wsi_device_options){
          .sw_device = use_sw_device,
          .extra_xwayland_image = true,
       });
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (display_fd >= 0)
+         close(display_fd);
       return result;
+   }
 
    physical_dev->wsi_device.supports_scanout = false;
    physical_dev->wsi_device.supports_modifiers =
@@ -818,29 +838,66 @@ vn_AcquireNextImage2KHR(VkDevice device,
    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
       return vn_error(dev->instance, result);
 
-   /* XXX this relies on renderer side doing implicit fencing */
-   if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
-      const VkImportSemaphoreFdInfoKHR info = {
-         .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
-         .semaphore = pAcquireInfo->semaphore,
-         .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
-         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-         .fd = -1,
-      };
-      VkResult ret = vn_ImportSemaphoreFdKHR(device, &info);
-      if (ret != VK_SUCCESS)
-         return vn_error(dev->instance, ret);
-   }
+   /* XXX this relies on renderer side doing implicit fencing.
+    *
+    * When sync_fd is available, we import fd=-1 which signals immediately.
+    * When sync_fd isn't available (e.g., macOS with MoltenVK), we do a
+    * dummy queue submit to signal the semaphore/fence.
+    */
+   if (dev->physical_device->renderer_sync_fd.semaphore_importable) {
+      if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+         const VkImportSemaphoreFdInfoKHR info = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+            .semaphore = pAcquireInfo->semaphore,
+            .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            .fd = -1,
+         };
+         VkResult ret = vn_ImportSemaphoreFdKHR(device, &info);
+         if (ret != VK_SUCCESS)
+            return vn_error(dev->instance, ret);
+      }
 
-   if (pAcquireInfo->fence != VK_NULL_HANDLE) {
-      const VkImportFenceFdInfoKHR info = {
-         .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
-         .fence = pAcquireInfo->fence,
-         .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
-         .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-         .fd = -1,
+      if (pAcquireInfo->fence != VK_NULL_HANDLE) {
+         const VkImportFenceFdInfoKHR info = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
+            .fence = pAcquireInfo->fence,
+            .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
+            .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+            .fd = -1,
+         };
+         VkResult ret = vn_ImportFenceFdKHR(device, &info);
+         if (ret != VK_SUCCESS)
+            return vn_error(dev->instance, ret);
+      }
+   } else if (pAcquireInfo->semaphore != VK_NULL_HANDLE ||
+              pAcquireInfo->fence != VK_NULL_HANDLE) {
+      /* Fallback: do a dummy queue submit to signal the semaphore/fence.
+       * This is needed on platforms without sync_fd support (e.g., macOS).
+       */
+      fprintf(stderr, "DBG: acquire fallback: sem=%p fence=%p\n",
+              (void*)pAcquireInfo->semaphore, (void*)pAcquireInfo->fence);
+
+      if (dev->queue_count == 0)
+         return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+
+      VkQueue queue_handle = vn_queue_to_handle(&dev->queues[0]);
+      VkSubmitInfo submit_info = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       };
-      VkResult ret = vn_ImportFenceFdKHR(device, &info);
+
+      if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+         submit_info.signalSemaphoreCount = 1;
+         submit_info.pSignalSemaphores = &pAcquireInfo->semaphore;
+
+         struct vn_semaphore *sem = vn_semaphore_from_handle(pAcquireInfo->semaphore);
+         fprintf(stderr, "DBG: sem type=%d feedback_slot=%p payload_type=%d\n",
+                 sem->type, (void*)sem->feedback.slot, sem->payload ? sem->payload->type : -1);
+      }
+
+      VkResult ret = vn_QueueSubmit(queue_handle, 1, &submit_info,
+                                    pAcquireInfo->fence);
+      fprintf(stderr, "DBG: acquire fallback submit result=%d\n", ret);
       if (ret != VK_SUCCESS)
          return vn_error(dev->instance, ret);
    }
@@ -855,12 +912,21 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
 
+   fprintf(stderr, "DBG: vn_QueuePresentKHR enter, implicit_fencing=%d async_present=%d\n",
+           dev->renderer->info.has_implicit_fencing, !VN_PERF(NO_ASYNC_PRESENT));
+
    if (!dev->renderer->info.has_implicit_fencing &&
        !VN_PERF(NO_ASYNC_PRESENT)) {
       struct vn_queue *queue = vn_queue_from_handle(_queue);
-      return vn_wsi_present_async(dev, queue, pPresentInfo);
+      fprintf(stderr, "DBG: vn_QueuePresentKHR calling async present\n");
+      VkResult result = vn_wsi_present_async(dev, queue, pPresentInfo);
+      fprintf(stderr, "DBG: vn_QueuePresentKHR async result=%d\n", result);
+      return result;
    }
 
-   return wsi_common_queue_present(
+   fprintf(stderr, "DBG: vn_QueuePresentKHR calling common present\n");
+   VkResult result = wsi_common_queue_present(
       queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
+   fprintf(stderr, "DBG: vn_QueuePresentKHR common result=%d\n", result);
+   return result;
 }

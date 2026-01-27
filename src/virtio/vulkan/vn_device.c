@@ -326,9 +326,13 @@ vn_device_fix_create_info(const struct vn_device *dev,
       }
    }
 
-   /* see vn_queue_submission_count_batch_semaphores */
-   if (!app_exts->KHR_external_semaphore_fd && has_wsi) {
-      assert(physical_dev->renderer_sync_fd.semaphore_importable);
+   /* see vn_queue_submission_count_batch_semaphores
+    * Only add external semaphore fd when the renderer supports sync_fd import.
+    * On macOS with MoltenVK, sync_fd isn't available but WSI can still work
+    * via the fallback fence wait mechanism in vn_wsi_fence_wait().
+    */
+   if (!app_exts->KHR_external_semaphore_fd && has_wsi &&
+       physical_dev->renderer_sync_fd.semaphore_importable) {
       extra_exts[extra_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
    }
 

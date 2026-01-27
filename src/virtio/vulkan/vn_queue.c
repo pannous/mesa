@@ -404,7 +404,9 @@ vn_queue_submission_fix_batch_semaphores(struct vn_queue_submission *submit,
       if (!vn_semaphore_wait_external(dev, sem))
          return VK_ERROR_DEVICE_LOST;
 
-      assert(dev->physical_device->renderer_sync_fd.semaphore_importable);
+      /* Skip sync_fd import if not available (e.g., macOS/MoltenVK) */
+      if (!dev->physical_device->renderer_sync_fd.semaphore_importable)
+         continue;
 
       const VkImportSemaphoreResourceInfoMESA res_info = {
          .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_RESOURCE_INFO_MESA,
@@ -995,6 +997,16 @@ vn_queue_submit(struct vn_queue_submission *submit)
    struct vn_instance *instance = dev->instance;
    VkResult result;
 
+   fprintf(stderr, "DBG: vn_queue_submit enter, batch_type=%d batch_count=%u\n",
+           submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2, submit->batch_count);
+   if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO && submit->submit_batches) {
+      for (uint32_t i = 0; i < submit->batch_count; i++) {
+         const VkSubmitInfo *si = &submit->submit_batches[i];
+         fprintf(stderr, "  batch[%u]: wait=%u cmd=%u signal=%u\n",
+                 i, si->waitSemaphoreCount, si->commandBufferCount, si->signalSemaphoreCount);
+      }
+   }
+
    /* To ensure external components waiting on the correct fence payload,
     * below sync primitives must be installed after the submission:
     * - explicit fencing: sync file export
@@ -1004,23 +1016,32 @@ vn_queue_submit(struct vn_queue_submission *submit)
     * - fence is an external fence
     * - has an external signal semaphore
     */
+   fprintf(stderr, "DBG: vn_queue_submit calling prepare_submit\n");
    result = vn_queue_submission_prepare_submit(submit);
    if (result != VK_SUCCESS)
       return vn_error(instance, result);
+   fprintf(stderr, "DBG: vn_queue_submit prepare done\n");
 
    /* skip no-op submit */
-   if (!submit->batch_count && submit->fence_handle == VK_NULL_HANDLE)
+   if (!submit->batch_count && submit->fence_handle == VK_NULL_HANDLE) {
+      fprintf(stderr, "DBG: vn_queue_submit no-op, returning\n");
       return VK_SUCCESS;
+   }
 
+   fprintf(stderr, "DBG: vn_queue_submit NO_ASYNC=%ld\n", VN_PERF(NO_ASYNC_QUEUE_SUBMIT));
    if (VN_PERF(NO_ASYNC_QUEUE_SUBMIT)) {
       if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+         fprintf(stderr, "DBG: sync vn_call_vkQueueSubmit2\n");
          result = vn_call_vkQueueSubmit2(
             dev->primary_ring, submit->queue_handle, submit->batch_count,
             submit->submit2_batches, submit->fence_handle);
+         fprintf(stderr, "DBG: sync vn_call_vkQueueSubmit2 done, result=%d\n", result);
       } else {
+         fprintf(stderr, "DBG: sync vn_call_vkQueueSubmit\n");
          result = vn_call_vkQueueSubmit(
             dev->primary_ring, submit->queue_handle, submit->batch_count,
             submit->submit_batches, submit->fence_handle);
+         fprintf(stderr, "DBG: sync vn_call_vkQueueSubmit done, result=%d\n", result);
       }
 
       if (result != VK_SUCCESS) {
@@ -1030,13 +1051,17 @@ vn_queue_submit(struct vn_queue_submission *submit)
    } else {
       struct vn_ring_submit_command ring_submit;
       if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+         fprintf(stderr, "DBG: async vn_submit_vkQueueSubmit2\n");
          vn_submit_vkQueueSubmit2(
             dev->primary_ring, 0, submit->queue_handle, submit->batch_count,
             submit->submit2_batches, submit->fence_handle, &ring_submit);
+         fprintf(stderr, "DBG: async vn_submit_vkQueueSubmit2 done\n");
       } else {
+         fprintf(stderr, "DBG: async vn_submit_vkQueueSubmit\n");
          vn_submit_vkQueueSubmit(dev->primary_ring, 0, submit->queue_handle,
                                  submit->batch_count, submit->submit_batches,
                                  submit->fence_handle, &ring_submit);
+         fprintf(stderr, "DBG: async vn_submit_vkQueueSubmit done\n");
       }
       if (!ring_submit.ring_seqno_valid) {
          vn_queue_submission_cleanup(submit);
@@ -1207,6 +1232,7 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
       .signalSemaphoreCount = submit->signalSemaphoreInfoCount,
       .pSignalSemaphores = _signal_sem_handles,
    };
+   fprintf(stderr, "DBG: 2_to_1 calling vn_queue_submit\n");
    result = vn_queue_submit(&(struct vn_queue_submission){
       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .queue_handle = queue_handle,
@@ -1214,6 +1240,7 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
       .submit_batches = &_submit,
       .fence_handle = fence_handle,
    });
+   fprintf(stderr, "DBG: 2_to_1 vn_queue_submit done, result=%d\n", result);
 
    STACK_ARRAY_FINISH(_wait_sem_handles);
    STACK_ARRAY_FINISH(_wait_stages);
@@ -1236,15 +1263,19 @@ vn_QueueSubmit2(VkQueue _queue,
 {
    VN_TRACE_FUNC();
 
+   fprintf(stderr, "DBG: vn_QueueSubmit2 enter, submitCount=%u\n", submitCount);
+
    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
    struct vn_queue *queue = vn_queue_from_handle(_queue);
    VkResult result;
 
+   fprintf(stderr, "DBG: vn_QueueSubmit2 calling tls_set and wsi_flush\n");
    vn_tls_set_async_pipeline_create();
    vn_wsi_flush(queue);
+   fprintf(stderr, "DBG: vn_QueueSubmit2 wsi_flush done, has_sync2=%d\n", dev->has_sync2);
 
-   if (dev->has_sync2) {
+   if (false && dev->has_sync2) { /* HACK: force 2->1 conversion */
       struct vn_queue_submission submit = {
          .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
          .queue_handle = _queue,
@@ -1257,11 +1288,14 @@ vn_QueueSubmit2(VkQueue _queue,
          return result;
    } else {
       VN_TRACE_SCOPE("2->1");
+      fprintf(stderr, "DBG: vn_QueueSubmit2 taking 2->1 path\n");
 
       for (uint32_t i = 0; i < submitCount; i++) {
+         fprintf(stderr, "DBG: vn_QueueSubmit2 calling 2_to_1 batch %u/%u\n", i, submitCount);
          result = vn_queue_submit_2_to_1(
             dev, _queue, &pSubmits[i],
             i == submitCount - 1 ? fence : VK_NULL_HANDLE);
+         fprintf(stderr, "DBG: vn_QueueSubmit2 2_to_1 batch %u done, result=%d\n", i, result);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -2448,9 +2482,12 @@ vn_GetSemaphoreFdKHR(VkDevice device,
       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
    struct vn_sync_payload *payload = sem->payload;
 
-   assert(sync_file);
-   assert(dev->physical_device->renderer_sync_fd.semaphore_exportable);
-   assert(dev->physical_device->renderer_sync_fd.semaphore_importable);
+   /* Return error if sync_fd export is not available (e.g., macOS/MoltenVK) */
+   if (!sync_file ||
+       !dev->physical_device->renderer_sync_fd.semaphore_exportable ||
+       !dev->physical_device->renderer_sync_fd.semaphore_importable) {
+      return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
 
    int fd = -1;
    if (payload->type == VN_SYNC_TYPE_DEVICE_ONLY) {

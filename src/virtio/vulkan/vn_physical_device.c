@@ -1091,7 +1091,11 @@ vn_physical_device_init_external_fence_handles(
 
    physical_dev->external_fence_handles = 0;
 
-   if (physical_dev->instance->renderer->info.has_external_sync) {
+   /* Only advertise sync_fd fence handles if the renderer actually supports
+    * sync_fd export. Same reasoning as for semaphores below.
+    */
+   if (physical_dev->instance->renderer->info.has_external_sync &&
+       physical_dev->renderer_sync_fd.fence_exportable) {
 #if !DETECT_OS_WINDOWS
       physical_dev->external_fence_handles =
          VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -1144,7 +1148,14 @@ vn_physical_device_init_external_semaphore_handles(
    physical_dev->external_binary_semaphore_handles = 0;
    physical_dev->external_timeline_semaphore_handles = 0;
 
-   if (physical_dev->instance->renderer->info.has_external_sync) {
+   /* Only advertise sync_fd semaphore handles if the renderer actually supports
+    * sync_fd import. On macOS with MoltenVK, sync_fd isn't available even though
+    * has_external_sync may be true (set by virtgpu unconditionally). Without this
+    * check, WSI will try to use sync_fd path and fail with assertion errors.
+    * When sync_fd isn't available, WSI falls back to implicit sync.
+    */
+   if (physical_dev->instance->renderer->info.has_external_sync &&
+       physical_dev->renderer_sync_fd.semaphore_importable) {
 #if !DETECT_OS_WINDOWS
       physical_dev->external_binary_semaphore_handles =
          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -1215,13 +1226,13 @@ vn_physical_device_get_native_extensions(
     * See vn_wsi_fence_wait() for the fallback implementation.
     */
    exts->KHR_swapchain = true;
-   exts->KHR_swapchain_maintenance1 = true;
-   exts->KHR_swapchain_mutable_format = true;
-   exts->EXT_hdr_metadata = true;
-   exts->EXT_swapchain_maintenance1 = true;
 
    /* These extensions require sync_fd support for proper operation */
    if (physical_dev->renderer_sync_fd.semaphore_importable) {
+      exts->KHR_swapchain_maintenance1 = true;
+      exts->KHR_swapchain_mutable_format = true;
+      exts->EXT_hdr_metadata = true;
+      exts->EXT_swapchain_maintenance1 = true;
       exts->KHR_incremental_present = true;
 #ifndef VK_USE_PLATFORM_WIN32_KHR
       exts->KHR_present_id = true;

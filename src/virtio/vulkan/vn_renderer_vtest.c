@@ -15,6 +15,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "drm-uapi/virtgpu_drm.h"
 #include "util/os_file.h"
@@ -77,11 +78,19 @@ vtest_connect_socket(struct vn_instance *instance, const char *path)
    struct sockaddr_un un;
    int sock;
 
+#ifdef SOCK_CLOEXEC
    sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+   sock = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
    if (sock < 0) {
       vn_log(instance, "failed to create a socket");
       return -1;
    }
+#ifndef SOCK_CLOEXEC
+   /* Set close-on-exec manually on macOS */
+   fcntl(sock, F_SETFD, FD_CLOEXEC);
+#endif
 
    memset(&un, 0, sizeof(un));
    un.sun_family = AF_UNIX;
